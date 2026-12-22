@@ -25,7 +25,8 @@ already sourced from a PDF statement). Then:
    statement's file so reconcile counts it there.
 3. A ledger row the statement holds but that is stored under another file -- a
    CSV export, or an interim the quarterly supersedes -- is re-attributed to the
-   statement (its original file is kept in raw_data). Reconcile attributes rows
+   statement (its original file is kept in raw_data, its balances replaced by
+   the statement's own). Reconcile attributes rows
    to statements by file, so a year of rows left under one CSV drifted every
    statement around it.
 
@@ -169,8 +170,24 @@ def plan(conn, account_id: int, statement, path: Path):
     # or an interim it supersedes). Reconcile attributes rows to statements by
     # FILE, so a year of rows left under one CSV lands in a single span and
     # drifts every statement around it.
-    adopt = [cand for _row, cand in pairs if not own(cand)]
+    adopt = [(row, cand) for row, cand in pairs if not own(cand)]
     return surplus, missing, (start, end), adopt
+
+
+def adopted_raw(raw: dict, source_file: str, statement, row) -> dict:
+    """Raw data for a row handed over to a statement.
+
+    Balances must come from the statement, not the export the row arrived in. An
+    export signs a card's balance the other way (-150.00 owing), and reconcile
+    works out a file's sign from its rows' balances: a few export balances left
+    on a statement that prints none flipped its closing balance, and reported a
+    drift of twice the amount owed.
+    """
+    out = {k: v for k, v in raw.items() if k not in ("balance", "closing_balance")}
+    out.setdefault("original_source_file", source_file)
+    printed = as_raw_transaction(statement, row).raw_data or {}
+    out.update({k: printed[k] for k in ("balance", "closing_balance") if k in printed})
+    return out
 
 
 def fy_spend(conn, account_id: int) -> dict:
@@ -248,7 +265,7 @@ def main():
         totals["adopt"] += len(adopt)
         if adopt:
             print(f"  ~ {len(adopt)} rows re-attributed to this statement from "
-                  f"{sorted({Path(c['source_file']).name for c in adopt})}")
+                  f"{sorted({Path(c['source_file']).name for _row, c in adopt})}")
         if not args.apply:
             continue
 
@@ -296,11 +313,10 @@ def main():
             if split is not None:
                 mark_shared(conn, txn_id, split)
 
-        for cand in adopt:
+        for row, cand in adopt:
             r = conn.execute("SELECT id, raw_data FROM raw_imports WHERE transaction_id = ?",
                              (cand["id"],)).fetchone()
-            raw = json.loads(r["raw_data"] or "{}")
-            raw.setdefault("original_source_file", cand["source_file"])
+            raw = adopted_raw(json.loads(r["raw_data"] or "{}"), cand["source_file"], statement, row)
             conn.execute("UPDATE raw_imports SET source_file = ?, raw_data = ? WHERE id = ?",
                          (source_file, json.dumps(raw), r["id"]))
 
